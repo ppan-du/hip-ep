@@ -11,7 +11,9 @@
 //   * 1 (sample selected): the registry records the sample's slot request,
 //     library + search path, bitcode buffer (empty => degraded no-clang build,
 //     skipped), and dialect registration (loaded here via loadAllDialects).
-//   * 0 (no plugins): dispatch is a clean no-op; the registry stays empty.
+//   * 0 (sample not selected): only a genuinely empty plugin selection requires
+//     an empty registry. External plugins keep their real contributions.
+// HIP_EP_EXPECT_PLUGIN_COUNT records the complete selected plugin set.
 // Either way dispatch must be safe + idempotent. Plain main() (no GTest).
 
 #include "hip/Compiler/PluginRegistry.h"
@@ -61,6 +63,9 @@ static_assert(std::is_same_v<decltype(&createLowerAllocsPass),
 #ifndef HIP_EP_EXPECT_SAMPLE
 #define HIP_EP_EXPECT_SAMPLE 0
 #endif
+#ifndef HIP_EP_EXPECT_PLUGIN_COUNT
+#define HIP_EP_EXPECT_PLUGIN_COUNT 0
+#endif
 
 extern "C" void
 hipEpRegisterPlugin_sample(hip::compiler::HipEpPluginRegistry &registry);
@@ -84,6 +89,19 @@ bool contains(const Range &range, llvm::StringRef needle) {
     if (llvm::StringRef(e) == needle)
       return true;
   return false;
+}
+
+std::array<std::size_t, 11> registrySizes() {
+  using namespace hip::compiler;
+  return {{pluginPassesForSlot(PipelineSlot::AfterSimplifyOnnx).size(),
+           pluginPassesForSlot(PipelineSlot::AfterOnnxLoopOutline).size(),
+           pluginPassesForSlot(PipelineSlot::AfterConvertOnnxToHip).size(),
+           pluginPassesForSlot(PipelineSlot::BeforeBufferization).size(),
+           pluginPassesForSlot(PipelineSlot::AfterPoolAllocs).size(),
+           pluginPassesForSlot(PipelineSlot::BeforeConvertHipToLLVM).size(),
+           pluginPassesForSlot(PipelineSlot::AfterGenerateInterface).size(),
+           pluginLibraries().size(), pluginLibraryPaths().size(),
+           pluginBitcodeBuffers().size(), pluginDialectRegistrations().size()}};
 }
 
 class CapturingFileSystem : public morphizen::FileSystem {
@@ -163,8 +181,11 @@ int main() {
 
   // Dispatch must be safe to call and idempotent (call twice).
   dispatchPluginRegistrationsOnce();
+  const auto firstRegistration = registrySizes();
   dispatchPluginRegistrationsOnce();
   check(true, "dispatchPluginRegistrationsOnce() ran without crashing");
+  check(firstRegistration == registrySizes(),
+        "repeated dispatch preserves every registry contribution count");
 
   auto slotPasses = pluginPassesForSlot(PipelineSlot::AfterConvertOnnxToHip);
   auto lateSlotPasses = pluginPassesForSlot(PipelineSlot::BeforeBufferization);
@@ -189,12 +210,17 @@ int main() {
   if (bitcode.empty()) {
     llvm::outs() << "[SKIP] no plugin bitcode (degraded build without clang)\n";
   } else {
-    check(bitcode.size() == 1, "exactly one plugin bitcode buffer recorded");
-    const auto &buf = bitcode.front();
-    const auto *bytes = static_cast<const unsigned char *>(buf.data);
-    bool magicOk = buf.sizeBytes >= 4 && bytes[0] == 'B' && bytes[1] == 'C' &&
-                   bytes[2] == 0xC0 && bytes[3] == 0xDE;
-    check(magicOk, "plugin bitcode carries the LLVM bitcode magic");
+    // Only the sample's contribution is known: an external plugin may call
+    // addRuntimeBitcode() more than once.
+#if HIP_EP_EXPECT_SAMPLE && HIP_EP_EXPECT_PLUGIN_COUNT == 1
+    check(bitcode.size() == 1, "exactly one sample bitcode buffer recorded");
+#endif
+    for (const auto &buf : bitcode) {
+      const auto *bytes = static_cast<const unsigned char *>(buf.data);
+      bool magicOk = buf.sizeBytes >= 4 && bytes[0] == 'B' && bytes[1] == 'C' &&
+                     bytes[2] == 0xC0 && bytes[3] == 0xDE;
+      check(magicOk, "plugin bitcode carries the LLVM bitcode magic");
+    }
   }
 
   // Dialect-registration path. The sample plugin contributes a minimal vendor
@@ -225,6 +251,7 @@ int main() {
           "(convert-hip-to-llvm guard admits it)");
   }
 #else
+#if HIP_EP_EXPECT_PLUGIN_COUNT == 0
   llvm::outs() << "Mode: NO plugins selected (dispatch must be a no-op)\n";
 
   check(slotPasses.empty(), "no plugin slot requests recorded");
@@ -233,6 +260,13 @@ int main() {
   check(libPaths.empty(), "no plugin library paths recorded");
   check(bitcode.empty(), "no plugin bitcode recorded");
   check(dialectRegs.empty(), "no plugin dialect registrations recorded");
+#else
+  llvm::outs() << "Mode: " << HIP_EP_EXPECT_PLUGIN_COUNT
+               << " external plugin(s) selected; sample tested explicitly\n";
+  // External plugins need not populate every registry category (a pass-only
+  // plugin is valid). Their own tests verify their promised contributions;
+  // this host test still checks idempotence and all focused sample fixtures.
+#endif
 
   // The authoritative default build deliberately selects no production
   // plugins, but still links the real sample archive into this focused test.
