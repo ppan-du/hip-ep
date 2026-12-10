@@ -7,8 +7,8 @@
 # Static compiler-plugin tests: the sample plugin (available to the registrar)
 # + a unit test that runs the registrar and checks the recorded registry state.
 # The sample is linked only when `sample` is in HIPDNN_EP_COMPILER_PLUGINS;
-# HIP_EP_EXPECT_SAMPLE tells the test which case to assert, so it passes in the
-# default (no-plugin) build and a plugin-enabled build alike.
+# HIP_EP_EXPECT_SAMPLE and HIP_EP_EXPECT_PLUGIN_COUNT distinguish an empty
+# selection from a production plugin that is not the in-tree sample.
 #=============================================================================
 
 message(STATUS "Configuring static compiler-plugin tests")
@@ -45,6 +45,9 @@ target_link_libraries(test_static_plugins PRIVATE
 hip_link_rocmlir_closure(test_static_plugins)
 
 # Tell the test whether the sample plugin is linked into this build.
+list(LENGTH HIPDNN_EP_COMPILER_PLUGINS _hip_ep_test_plugin_count)
+target_compile_definitions(test_static_plugins PRIVATE
+  HIP_EP_EXPECT_PLUGIN_COUNT=${_hip_ep_test_plugin_count})
 if("sample" IN_LIST HIPDNN_EP_COMPILER_PLUGINS)
   target_compile_definitions(test_static_plugins PRIVATE HIP_EP_EXPECT_SAMPLE=1)
 else()
